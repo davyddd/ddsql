@@ -72,7 +72,10 @@ mappings, `time` and `timedelta` are not serialized: like any other type missing
 String values are escaped according to the dialect rules, so quotes, backslashes 
 and control characters cannot break the query:
 
-- `BaseSerializer` doubles single quotes (`O'Brien` → `'O''Brien'`), as defined by the SQL standard.
+- `BaseSerializer` doubles single quotes (`O'Brien` → `'O''Brien'`), as defined by the SQL standard. That is
+  safe only where a backslash inside a literal is an ordinary character. A database that reads `\'` as an escaped
+  quote (MySQL by default) is open to injection through it: a serializer for such a database must override
+  `escape_string`, as `ClickhouseSerializer` does.
 - `ClickhouseSerializer` escapes backslashes, single quotes and all control characters 
   with backslash sequences (`O'Brien` → `'O\'Brien'`, newline → `\n`, other control characters → `\xHH`).
 - `PostgresSerializer` doubles single quotes; strings containing backslashes or control 
@@ -116,6 +119,11 @@ WHERE
     AND created_at > {{ serialize_value(created_at) }}
 ```
 
+A bare `{{ value }}` goes into the query as it is, with no escaping: that is how a template gets a column name
+or a ready piece of SQL. Only values the code itself defines may be written that way, such as a constant or a
+name picked from a fixed mapping; anything that comes from outside goes through `serialize_value`, numbers
+included.
+
 To add custom functions to templates, override the `template_functions` property. They are installed as Jinja
 globals, so they are available inside macros and included templates as well:
 
@@ -155,7 +163,6 @@ from collections.abc import Sequence
 from typing import Any
 
 from ddutils.connections import ConnectionManagerFactory
-from sqlalchemy import text
 
 from ddsql.adapter import Adapter
 from ddsql.serializers import PostgresSerializer
@@ -170,9 +177,15 @@ class PostgresAdapter(Adapter):
     async def _execute(self) -> Sequence[dict[str, Any]]:
         async with atomic(alias=self.alias) as session:
             query = await self.get_query()  # the rendered SQL query
-            result = await session.execute(text(query))
+            connection = await session.connection()
+            result = await connection.exec_driver_sql(query, execution_options={'no_parameters': True})
             return [dict(zip(result.keys(), row)) for row in result.fetchall()]
 ```
+
+The rendered query is complete SQL, so it goes to the driver as it is. SQLAlchemy's `text(query)` does not fit
+here: it looks for `:name` bind parameters in the whole string, literals included, so a value like `{"a":1}` fails
+with "a value is required for bind parameter" and a `\:` in a value loses its backslash. `no_parameters` keeps the
+driver from reading a `%` in a value as a placeholder of its own.
 
 Intermediate adapter classes without `_execute` are abstract and need no `serializer`; a concrete adapter
 without one raises `NotImplementedError` at class definition.
@@ -315,7 +328,7 @@ query = Query(
         FROM users
         WHERE 
             created_at > {{ serialize_value(created_after) }}
-        LIMIT {{ limit }}
+        LIMIT {{ serialize_value(limit) }}
     '''
 )
 
